@@ -47,6 +47,8 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogFile = Join-Path $ScriptDir "output.txt"
 $ConfigFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $ScriptDir "config.json" }
 $DuckDnsUrl = "https://www.duckdns.org/update"
+$RetryTimeoutMinutes = 10
+$RetryDelaySeconds = 30
 $ConsoleHostNames = @('ConsoleHost', 'Windows PowerShell ISE Host', 'Visual Studio Code Host')
 
 # Color-coded logging function
@@ -168,55 +170,75 @@ function Update-DuckDns {
         [string]$IP
     )
     
-    try {
-        # Build request URL with proper encoding
-        $uriBuilder = "$DuckDnsUrl`?"
-        $uriBuilder += "domains=$([System.Uri]::EscapeDataString($Domains))"
-        $uriBuilder += "&token=$([System.Uri]::EscapeDataString($Token))"
-        
-        if ($IP) {
-            $uriBuilder += "&ip=$([System.Uri]::EscapeDataString($IP))"
+    # Returns $true if the update was accepted, $false if Duck DNS rejected it.
+    # Throws on network or server errors so the caller can retry.
+    # Build request URL with proper encoding
+    $uriBuilder = "$DuckDnsUrl`?"
+    $uriBuilder += "domains=$([System.Uri]::EscapeDataString($Domains))"
+    $uriBuilder += "&token=$([System.Uri]::EscapeDataString($Token))"
+    
+    if ($IP) {
+        $uriBuilder += "&ip=$([System.Uri]::EscapeDataString($IP))"
+    }
+    
+    Write-Log "Sending update request for domain(s): $Domains" "Info"
+    
+    # Make the request and normalize to string (some hosts return byte[] in .Content)
+    if ($PSVersionTable.PSVersion.Major -gt 2) {
+        $raw = (Invoke-WebRequest $uriBuilder -UseBasicParsing -TimeoutSec 10).Content
+        if ($raw -is [byte[]]) {
+            try {
+                $response = [System.Text.Encoding]::UTF8.GetString($raw).Trim()
+            }
+            catch {
+                $response = [System.Text.Encoding]::Default.GetString($raw).Trim()
+            }
         }
-        
-        Write-Log "Sending update request for domain(s): $Domains" "Info"
-        
-        # Make the request and normalize to string (some hosts return byte[] in .Content)
-        if ($PSVersionTable.PSVersion.Major -gt 2) {
-            $raw = (Invoke-WebRequest $uriBuilder -UseBasicParsing -TimeoutSec 10).Content
-            if ($raw -is [byte[]]) {
-                try {
-                    $response = [System.Text.Encoding]::UTF8.GetString($raw).Trim()
-                }
-                catch {
-                    $response = [System.Text.Encoding]::Default.GetString($raw).Trim()
-                }
-            }
-            elseif ($null -ne $raw) {
-                $response = $raw.ToString().Trim()
-            }
-            else {
-                $response = ""
-            }
+        elseif ($null -ne $raw) {
+            $response = $raw.ToString().Trim()
         }
         else {
-            $response = (New-Object System.IO.StreamReader ([System.Net.WebRequest]::Create($uriBuilder).GetResponse().GetResponseStream())).ReadToEnd().Trim()
-        }
-        
-        # Validate response
-        if ($response -like "*OK*") {
-            Write-Log "SUCCESS: Duck DNS updated. Response: $response" "Success"
-        }
-        elseif ($response -like "*NOTOK*") {
-            Write-Log "Duck DNS response indicates failure: $response" "Warning"
-        }
-        else {
-            Write-Log "Duck DNS response: $response" "Info"
+            $response = ""
         }
     }
-    catch {
-        $errorMsg = $_.Exception.Message
-        Write-Log "ERROR: Failed to update Duck DNS - $errorMsg" "Error"
-        exit 1
+    else {
+        $response = (New-Object System.IO.StreamReader ([System.Net.WebRequest]::Create($uriBuilder).GetResponse().GetResponseStream())).ReadToEnd().Trim()
+    }
+    
+    # Validate response: Duck DNS answers "OK" or "KO"
+    if ($response -eq "OK") {
+        Write-Log "SUCCESS: Duck DNS updated. Response: $response" "Success"
+        return $true
+    }
+    if ($response -eq "KO") {
+        Write-Log "ERROR: Duck DNS rejected the update (check domain and token). Response: $response" "Error"
+        return $false
+    }
+    throw "Unexpected Duck DNS response: $response"
+}
+
+# Retry transient failures (e.g. network not ready after resuming from sleep, HTTP 5xx)
+function Invoke-UpdateWithRetry {
+    param(
+        [string]$Domains,
+        [string]$Token,
+        [string]$IP
+    )
+
+    $deadline = (Get-Date).AddMinutes($RetryTimeoutMinutes)
+    while ($true) {
+        try {
+            return (Update-DuckDns -Domains $Domains -Token $Token -IP $IP)
+        }
+        catch {
+            $errorMsg = $_.Exception.Message
+            if ((Get-Date).AddSeconds($RetryDelaySeconds) -ge $deadline) {
+                Write-Log "ERROR: Failed to update Duck DNS - $errorMsg" "Error"
+                return $false
+            }
+            Write-Log "Attempt failed, retrying in $RetryDelaySeconds seconds - $errorMsg" "Warning"
+            Start-Sleep -Seconds $RetryDelaySeconds
+        }
     }
 }
 
@@ -228,7 +250,9 @@ try {
     $creds = Get-Credentials -DomainsParam $Domains -TokenParam $Token -IpParam $IP
     
     # Perform the update
-    Update-DuckDns -Domains $creds.Domains -Token $creds.Token -IP $creds.IP
+    if (-not (Invoke-UpdateWithRetry -Domains $creds.Domains -Token $creds.Token -IP $creds.IP)) {
+        exit 1
+    }
     
     Write-Log "Duck DNS Updater completed successfully" "Success"
 }
